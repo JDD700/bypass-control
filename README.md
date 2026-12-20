@@ -65,12 +65,17 @@ This is the complete procedure, in order. Total time: about 5 minutes, plus the 
 
 - A **25 W+ USB PD PPS wall charger** (Samsung's "Super Fast Charging" class) and a decent cable.
 - Your phone charged above **20%**, with **Fast charging** turned on (Settings → Battery → Charging settings).
-- A computer with **ADB** (Android platform tools) for the install step — or, if you already run Shizuku, an installer app that works through it.
+- A computer with **ADB** (Android platform tools) for the install step — **or no computer at all** using **Shizuku** + **[Install with Options](https://github.com/zacharee/InstallWithOptions)** directly on the phone (both options are covered in Step 1).
 - Optional but recommended: turn **off** Samsung's Battery Protection limiter while you evaluate this app — two limiters acting at once make each other's behaviour hard to read. The app's setup check will warn you if it finds it on.
 
 ## Step 1 — Install the APK (the old-SDK step)
 
+> **Why you can't just tap the APK on Android 14+:** This app intentionally targets API level 22 (`targetSdk 22`) so the Direct write path can work without Shizuku (details in *How it works* below). Since Android 14, tapping an APK with `targetSdk < 23` in your file manager is blocked with *"App not installed as app isn't compatible with your phone"*. Use **either** Option A (computer) or Option B (on-device, no computer) to override that check for this install.
+
 1. Download the latest APK (e.g. `BypassControl-v1.10.0.apk`) from [Releases](https://github.com/JDD700/bypass-control/releases).
+
+### Option A — From a computer (ADB)
+
 2. On the phone: enable **Developer options** (tap Build number 7 times) and **USB debugging**, connect the phone, and accept the debugging prompt on the phone.
 3. On the computer, in the folder with the APK:
 
@@ -79,9 +84,19 @@ This is the complete procedure, in order. Total time: about 5 minutes, plus the 
    ```
 
    - On Windows PowerShell, that's `.\adb install -r --bypass-low-target-sdk-block "C:\path\to\BypassControl-v1.10.0.apk"`.
-   - What the flag means: the app intentionally targets API level 22 (an old Android version) — that's what allows the Direct write path (details below). Since Android 14, the installer blocks apps targeting very old versions as a safety default; this flag is you, the device owner, overriding that default for this one install. `-r` lets the same command update the app later.
+   - `-r` lets the same command update the app later while keeping your settings.
    - Expected result: `Success`.
-4. First launch shows a one-time **"This app was built for an older version of Android"** dialog. Tap **OK**. That dialog is the visible price of the write path — every app using this technique shows it.
+
+### Option B — On-device, no computer (Shizuku + Install with Options)
+
+2. Install **[Shizuku](https://shizuku.rikka.app/)** and **[Install with Options](https://github.com/zacharee/InstallWithOptions)** (open-source installer that uses Shizuku).
+3. Open **Shizuku** and start it via **Wireless debugging** (follow its built-in pairing guide — no PC needed).
+4. Open **Install with Options**, grant it Shizuku access, check **Bypass Low Target SDK Block**, tap **Choose Files**, select `BypassControl-v1.10.0.apk`, and tap **Install**.
+   - You only need Shizuku for this one-time install: if your phone passes the Direct write check in Step 2, Bypass Control will keep working across reboots even with Shizuku stopped or uninstalled.
+
+### First launch
+
+First launch shows a one-time **"This app was built for an older version of Android"** dialog. Tap **OK**. That dialog is the visible price of the write path — every app using this technique shows it.
 
 ## Step 2 — Run the setup check
 
