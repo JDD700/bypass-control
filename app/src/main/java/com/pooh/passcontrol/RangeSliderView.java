@@ -56,6 +56,7 @@ public class RangeSliderView extends View {
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF tmpRect = new RectF();
 
     public RangeSliderView(Context c) {
         super(c);
@@ -108,11 +109,13 @@ public class RangeSliderView extends View {
 
     private float xFor(int v) {
         float w = getWidth() - 2 * padX();
+        if (w <= 0 || max <= min) return padX();
         return padX() + w * (v - min) / (float) (max - min);
     }
 
     private int valueFor(float x) {
         float w = getWidth() - 2 * padX();
+        if (w <= 0 || max <= min) return min;
         float frac = (x - padX()) / w;
         int raw = min + Math.round(frac * (max - min));
         int snapped = min + Math.round((raw - min) / (float) step) * step;
@@ -128,7 +131,8 @@ public class RangeSliderView extends View {
         float trackH = dp(6);
         float r = trackH / 2;
 
-        canvas.drawRoundRect(new RectF(left, y - r, right, y + r), r, r, trackPaint);
+        tmpRect.set(left, y - r, right, y + r);
+        canvas.drawRoundRect(tmpRect, r, r, trackPaint);
 
         float xa = xFor(valA);
         float xb = xFor(valB);
@@ -170,7 +174,8 @@ public class RangeSliderView extends View {
     private void seg(Canvas c, float x1, float x2, float y, float h) {
         if (x2 > x1) {
             float r = h / 2;
-            c.drawRoundRect(new RectF(x1, y - r, x2, y + r), r, r, fillPaint);
+            tmpRect.set(x1, y - r, x2, y + r);
+            c.drawRoundRect(tmpRect, r, r, fillPaint);
         }
     }
 
@@ -235,7 +240,11 @@ public class RangeSliderView extends View {
                 if (up > max) up -= span;
                 int down = other - minGap;
                 if (down < min) down += span;
-                v = Math.abs(v - up) <= Math.abs(v - down) ? up : down;
+                int du = Math.abs(v - up);
+                du = Math.min(du, span - du);
+                int dd = Math.abs(v - down);
+                dd = Math.min(dd, span - dd);
+                v = du <= dd ? up : down;
             }
         } else {
             if (active == 0) v = Math.min(v, other - minGap);

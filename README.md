@@ -28,8 +28,8 @@ Bypass Control is the missing middle: **set a time window and a percentage, and 
 - **A hard cap you control.** Never charge above a level you set (80–95%, default 95%) — in every mode, even Off. Your ceiling, not a preset.
 - **Auto | Off, nothing else.** One selector. Off is a real off: bypass is forced off and kept off.
 - **Control it from the notification.** The persistent notification shows the live state and carries a Turn Off / Turn On button — no need to open the app.
-- **It watches itself.** If the battery rises or drains while bypass should be holding (a weak charger, firmware dropping bypass with the screen off), you get a warning notification, not a silent surprise.
-- **A setup check that speaks plainly.** First run answers the only question that matters — *"can this phone do this, and by which path?"* — with a checklist and a READY / NOT READY verdict, instead of a mysterious failure weeks later.
+- **It watches itself — and recovers automatically.** Current-first dropout detection (with a 90 s startup settle grace and 45 s sustained current check) catches hardware bypass drops early and runs a bounded `0 → 4 s → 1` toggle recovery — both under the normal threshold and under the Hard Cap. After an Auto OFF write in deep sleep, an effect check verifies charging actually resumed and pulses `1 → 6 s → 0` under a partial wake lock (never waking the screen) if firmware didn't apply it. A 15-minute deep-sleep recheck alarm backs up window edges, and wireless-only pads are automatically excluded from false dropout alarms.
+- **A setup check that speaks plainly.** First run answers the only question that matters — *"can this phone do this, and by which path?"* — with a checklist (including exact-alarm status on Android 12+) and a READY / NOT READY verdict, instead of a mysterious failure weeks later.
 
 ## Who it's for
 
@@ -70,15 +70,15 @@ This is the complete procedure, in order. Total time: about 5 minutes, plus the 
 
 ## Step 1 — Install the APK (the old-SDK step)
 
-1. Download `BypassControl-v10.apk` from [Releases](https://github.com/JDD700/bypass-control/releases).
+1. Download the latest APK (e.g. `BypassControl-v1.10.0.apk`) from [Releases](https://github.com/JDD700/bypass-control/releases).
 2. On the phone: enable **Developer options** (tap Build number 7 times) and **USB debugging**, connect the phone, and accept the debugging prompt on the phone.
 3. On the computer, in the folder with the APK:
 
    ```
-   adb install -r --bypass-low-target-sdk-block BypassControl-v10.apk
+   adb install -r --bypass-low-target-sdk-block BypassControl-v1.10.0.apk
    ```
 
-   - On Windows PowerShell, that's `.\adb install -r --bypass-low-target-sdk-block "C:\path\to\BypassControl-v10.apk"`.
+   - On Windows PowerShell, that's `.\adb install -r --bypass-low-target-sdk-block "C:\path\to\BypassControl-v1.10.0.apk"`.
    - What the flag means: the app intentionally targets API level 22 (an old Android version) — that's what allows the Direct write path (details below). Since Android 14, the installer blocks apps targeting very old versions as a safety default; this flag is you, the device owner, overriding that default for this one install. `-r` lets the same command update the app later.
    - Expected result: `Success`.
 4. First launch shows a one-time **"This app was built for an older version of Android"** dialog. Tap **OK**. That dialog is the visible price of the write path — every app using this technique shows it.
@@ -133,7 +133,7 @@ Two things to know about Shizuku mode:
 - **Mode:** leave it on **Auto**.
 - **Bypass window:** drag the two thumbs on the 24-hour slider to the hours you want bypass available (e.g. ON 08:00 / OFF 23:00). Overnight windows work — ON 22:00, OFF 07:00 wraps past midnight. Outside the window the phone always charges normally.
 - **Battery:** one slider, one number. Below it the phone charges; at or above it, bypass holds it there. A good starting point is 80–90%.
-- **Hard cap:** the "Never charge above" toggle (default ON) with its level stepper (80–95%, default 95%). This outranks everything — even Off mode — because it's a ceiling, not a schedule.
+- **Hard cap:** the "Never charge above" toggle (default ON) with its level stepper (80–95%, default 95%). This outranks everything — even Off mode — because it's a ceiling, not a schedule. Once engaged at your cap level, it stays latched until the battery drops 2% below the cap (or you unplug, disable the cap, or change the cap level), and receives the same dropout detection and toggle recovery as Auto mode.
 
 ## Step 5 — Confirm it's actually working
 
@@ -144,10 +144,10 @@ Two things to know about Shizuku mode:
 
 ## Daily use
 
-- **Blue card = running off the charger. Black = charging or off.** That's the entire status language.
+- **Blue card = running off the charger. Black = charging or off.** That's the entire status language — both in the app and on the persistent notification banner (which uses a solid blue banner on One UI while bypass is ON, and red on a write failure).
 - The **persistent notification** shows the state and has a **Turn Off / Turn On (Auto)** button for quick control without opening the app.
-- **Unplugging always resets bypass off** — the phone can never be left in a weird state by a forgotten setting.
-- **Warnings are notifications, not log lines:** if the percentage rises while bypass should be holding (firmware dropped it, e.g. screen off), or drains while it's on (charger can't keep up), you get a high-priority alert saying which.
+- **Unplugging always resets bypass off** (and clears any active hard-cap latch) — the phone can never be left in a weird state by a forgotten setting.
+- **Automatic recovery & warnings:** if charging current returns while bypass should be holding on a wired charger, the app logs diagnostics, posts a warning notification, and runs a bounded `0 → 4 s → 1` toggle recovery. On wireless-only pads, dropout warnings and toggle corrections are skipped automatically because USB-PD bypass doesn't apply to wireless charging.
 - Below **25%**, bypass will never switch on — a hard safety floor.
 
 ## Troubleshooting
@@ -158,7 +158,8 @@ Two things to know about Shizuku mode:
 | Write test fails even in Shizuku mode | Shizuku not started, or permission not granted — check the SETUP CHECK lines; they name which. If both are fine, your model may not expose `pass_through` at all: please file an issue with your model + One UI version. |
 | Bypass ON, but % keeps rising | Not really bypassing: charger isn't PPS / under 25 W, or Fast charging is off in Samsung settings. The app will also post a warning. |
 | Bypass ON, but % drains | The charger can't cover the phone's current draw (weak brick, bad cable, heavy load, heat throttling). Try the original Samsung-class PPS charger. |
-| Works with screen on, drops off with screen off | Some firmware drops bypass on blank screen; the app's 5-minute plugged-in watchdog re-asserts it and logs `Re-asserted bypass (was reset - possibly screen-off)`. If that line repeats constantly on your model, tell us in an issue. |
+| Works with screen on, drops off with screen off | Some firmware drops bypass on blank screen; the app's 5-minute plugged-in watchdog re-asserts it, and current-first dropout detection runs a `0 → 4 s → 1` toggle recovery if the hardware stopped bypassing while the setting still reads `1`. If it keeps dropping, check the in-app log and file an issue with your model + One UI version. |
+| Window ended overnight, but phone didn't charge | Deep sleep can occasionally swallow a single `pass_through=0` write; the app's 15-minute recheck alarm and Auto-OFF effect check detect flat charging and run a screen-off-safe `1 → 6 s → 0` toggle pulse (plus a one-shot retry on unlock). Also make sure **Exact alarms** shows allowed in SETUP CHECK. |
 | App seems dead after a while | Samsung put it to sleep: re-check the background-run exemption (Step 3.3) and remove it from deep-sleeping apps. In Shizuku mode, also check Shizuku is still running (reboot stops it). |
 | Percentage "stuck" just below your number | Normal: it charges to your level, holds, and only tops up when it drifts below. The number is a threshold, not a target it hovers above. |
 
@@ -175,17 +176,23 @@ Two things to know about Shizuku mode:
 
 Needs JDK 17+ and the Android SDK (platform 34, build-tools 34.0.0) via `JAVA_HOME` / `ANDROID_SDK_ROOT`, or dropped under `tools/`:
 
-```
+```bash
+# Linux / macOS
 ./build-manual.sh
 ```
 
-The script fetches the Shizuku libraries from Maven Central on first run and produces a signed APK (with a locally generated key if you don't provide `debug.keystore` — fine for your own builds; official releases use the maintainer's private key, which is not in this repo).
+```powershell
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File .\build-win.ps1
+```
+
+Both scripts read `versionCode` / `versionName` from `app/build.gradle`, fetch the Shizuku 12.2.0 libraries from Maven Central on first run, and produce a signed APK (with a locally generated key if you don't provide `debug.keystore` — fine for your own builds; official releases use the maintainer's private key, which is not in this repo).
 
 ## How it works
 
 Samsung devices with bypass support expose a system setting, `pass_through` (1 = run off the charger, 0 = charge normally). Bypass Control automates that one setting:
 
-- **Event-driven, not polling.** It reacts to battery-change events, checks itself every 5 minutes only while plugged in, holds a wakelock only for the milliseconds a write takes, and uses no network or location. Its own battery footprint is effectively zero.
+- **Event-driven, not polling.** It reacts to battery-change events, runs a 5-minute watchdog and 15-minute deep-sleep recheck backup only while plugged in, holds a partial wake lock only during writes or short recovery pulses (never waking the screen), and uses no network or location. Its own battery footprint is effectively zero.
 - **Every write is verified** by reading the setting back, and logged. A failed write raises a notification.
 - **Safety rails:** bypass is never switched on below 25%, unplugging always resets it off, and the hard cap outranks every other rule.
 - **Why targetSdk 22?** Android's SettingsProvider rejects writes to vendor system keys from apps targeting modern API levels — even with every permission granted (we verified this the hard way: same code, same grants, target 34 → every write thrown back; target 22 → works). Apps targeting API ≤ 22 fall under a legacy path where the write is permitted; several long-standing Samsung tweakers rely on the same fact. The trade-offs are the ADB install step and no Play Store — this app is distributed here, on GitHub. And it's exactly why the Shizuku fallback exists: on firmware where even the legacy path is closed, the shell identity Shizuku provides is the other door.

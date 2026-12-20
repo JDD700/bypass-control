@@ -64,8 +64,10 @@ public class MainActivity extends Activity {
     private TextView setupVerdictText, setupLinesText, setupExecBtn;
     private Switch capSwitch;
     private TextView capTitleText, capLineText, capLevelText;
+    private LinearLayout capLvlRow;
     private LinearLayout autoContainer, offContainer;
     private RangeSliderView timeSlider, battSlider;
+    private String lastLogShown = null;
 
     private final BroadcastReceiver battUi = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) { refreshStatus(i); }
@@ -79,6 +81,7 @@ public class MainActivity extends Activity {
     private final Runnable statusPoll = new Runnable() {
         @Override public void run() {
             refreshStatus(null);
+            refreshLog();
             uiHandler.postDelayed(this, 2000);
         }
     };
@@ -108,6 +111,10 @@ public class MainActivity extends Activity {
         // while the app was in the background - re-sync the controls.
         applyModeUi();
         applyCapUi();
+        rebuildBattSlider();
+        int hold = Pc.holdPct(this);
+        battSlider.setValues(hold, hold);
+        updateHoldLabel();
         refreshSetup();
         refreshStatus(null);
         refreshLog();
@@ -293,7 +300,7 @@ public class MainActivity extends Activity {
         capCard.addView(capRow);
         // v10: cap LEVEL stepper (80-95, 5% steps). The level is a number,
         // not a rule, so a simple - value + row is all it needs.
-        LinearLayout capLvlRow = new LinearLayout(this);
+        capLvlRow = new LinearLayout(this);
         capLvlRow.setOrientation(LinearLayout.HORIZONTAL);
         capLvlRow.setGravity(Gravity.CENTER_VERTICAL);
         capLvlRow.setPadding(0, dp(8), 0, 0);
@@ -501,18 +508,18 @@ public class MainActivity extends Activity {
                     ? "Stops charging at " + cap + "% in every mode, even Off."
                     : "Off — the battery may charge to 100%.");
         }
+        if (capLvlRow != null) capLvlRow.setAlpha(on ? 1.0f : 0.45f);
     }
 
-    /** Cap level stepper: save the new level, then the same consequences
-     *  as the toggle - the battery slider's ceiling follows the cap, a
-     *  stored threshold above the new cap re-clamps, and a strict (fresh)
-     *  poke applies the new cap immediately (lowering the cap to the
-     *  current level engages bypass in that same moment). */
+    /** Cap level stepper: save the new level, clear any stale latch from the
+     *  old cap level, update the battery slider ceiling, apply immediately,
+     *  and poke the service with EXTRA_FRESH so everything stays in sync. */
     private void stepCapLevel(int delta) {
         int cur = Pc.capPct(this);
         int next = Math.max(80, Math.min(95, cur + delta));
         if (next == cur) return;
         Pc.cfg(this).edit().putInt("capPct", next).apply();
+        Pc.setCapActive(this, false); // clear stale latch from old cap level; applyRulesNow re-latches if level >= next
         applyCapUi();
         rebuildBattSlider();
         int hold = Pc.holdPct(this);
@@ -520,13 +527,14 @@ public class MainActivity extends Activity {
         updateHoldLabel();
         Pc.log(this, "Hard cap level set: " + next + "%");
         setLast("Hard cap level set: " + next + "%");
-        startPassService(true);
+        boolean wroteOn = applyRulesNow("Hard cap " + next + "%");
+        startPassService(true, wroteOn);
         refreshStatus(null);
         refreshLog();
     }
 
-    /** Rebuild the battery slider for the current cap state: max 95 with the
-     *  cap ON (a stored threshold above 95 reads back clamped to 95 via
+    /** Rebuild the battery slider for the current cap state: max = capPct with
+     *  the cap ON (a stored threshold above capPct reads back clamped via
      *  Pc.holdPct), max 100 with the cap OFF. */
     private void rebuildBattSlider() {
         if (battSlider == null) return;
@@ -534,13 +542,12 @@ public class MainActivity extends Activity {
         battSlider.setSingleMode(true);
     }
 
-    /** Cap toggle = a config change: save the pref FIRST, then poke the
-     *  service with the strict (EXTRA_FRESH) re-eval so it bites immediately -
-     *  turning the cap ON while plugged at 97% engages bypass in that same
-     *  moment (the service's cap block outranks the fresh threshold eval);
-     *  turning it OFF hands control straight back to the normal rules. */
+    /** Cap toggle = a config change: save the pref FIRST, reset any stale
+     *  latch, apply immediately in-process so the status card updates without
+     *  lag, then poke the service with EXTRA_FRESH. */
     private void onCapToggle(boolean on) {
         Pc.cfg(this).edit().putBoolean("capEnabled", on).apply();
+        Pc.setCapActive(this, false);
         applyCapUi();
         rebuildBattSlider();
         int hold = Pc.holdPct(this); // re-clamped under the new cap state
@@ -548,7 +555,8 @@ public class MainActivity extends Activity {
         updateHoldLabel();
         Pc.log(this, "Hard cap " + Pc.capPct(this) + "%: " + (on ? "ON" : "OFF"));
         setLast("Hard cap " + Pc.capPct(this) + "%: " + (on ? "ON" : "OFF"));
-        startPassService(true);
+        boolean wroteOn = applyRulesNow("Hard cap " + (on ? "ON" : "OFF"));
+        startPassService(true, wroteOn);
         refreshStatus(null);
         refreshLog();
     }
@@ -586,48 +594,71 @@ public class MainActivity extends Activity {
     private void setMode(String m) {
         if (m.equals(Pc.mode(this))) { applyModeUi(); return; }
         Pc.setMode(this, m);
+        boolean wroteOn = false;
         if (Pc.MODE_AUTO.equals(m)) {
             Pc.log(this, "Mode: Auto");
             setLast("Mode: Auto");
-            applyAutoNow(); // v9: apply the rule HERE, synchronously - no waiting on the service poke
+            wroteOn = applyRulesNow("Mode: Auto");
         } else {
-            Pc.WriteResult r = Pc.write(this, 0);
-            String msg = r.verified(0)
-                    ? "Mode: Off - bypass forced OFF VERIFIED readback=0"
-                    : "Mode: Off - bypass forced OFF WRITE FAILED readback=" + r.readback
-                            + (r.error != null ? " err=" + r.error : "");
-            Pc.log(this, msg);
-            setLast(msg);
+            // Respect an active hard cap so switching to Off at >= capPct
+            // doesn't thrash pass_through 0 -> 1 against PassService.
+            Intent batt = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            boolean capHolding = false;
+            if (batt != null) {
+                int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                int lvl = batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int scale = batt.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                int level = (lvl >= 0 && scale > 0) ? Math.round(lvl * 100f / scale) : -1;
+                if (plugged != 0 && level >= 0 && Pc.updateCapLatch(this, level, true)) {
+                    capHolding = true;
+                }
+            }
+            if (capHolding) {
+                String msg = "Mode: Off (hard cap " + Pc.capPct(this) + "% active - keeping bypass ON)";
+                Pc.log(this, msg);
+                setLast(msg);
+                wroteOn = applyRulesNow("Mode: Off");
+            } else {
+                Pc.WriteResult r = Pc.write(this, 0);
+                String msg = r.verified(0)
+                        ? "Mode: Off - bypass forced OFF VERIFIED readback=0"
+                        : "Mode: Off - bypass forced OFF WRITE FAILED readback=" + r.readback
+                                + (r.error != null ? " err=" + r.error : "");
+                Pc.log(this, msg);
+                setLast(msg);
+            }
         }
         applyModeUi();
-        startPassService(true); // fresh poke: switching into Auto re-evaluates strictly at once
+        startPassService(true, wroteOn); // fresh poke: sync notification, alarms, and tracking
         refreshStatus(null);
         refreshLog();
     }
 
-    /** v9: apply the Auto rules immediately, in the tap handler itself.
-     *  Before v9, switching Off -> Auto only POKED the service and waited for
-     *  its next evaluation - and the status card only re-read pass_through on
-     *  battery-change broadcasts, so both the actual switch and (especially)
-     *  the blue card could lag by minutes at a flat battery %. This runs the
-     *  same decision the service's fresh evaluation makes (hard cap ->
-     *  window -> charge threshold, 25% floor), with a verified write, right
-     *  now. The service poke in setMode() still follows for the notification
-     *  text and window alarms. Unplugged: nothing to do - the unplug reset
-     *  already guarantees bypass is off. */
-    private void applyAutoNow() {
+    /** Apply current rules immediately in the tap handler (hard cap -> Off ->
+     *  window -> charge threshold, 25% floor), so mode/cap changes update
+     *  pass_through and the blue/black card synchronously without waiting on
+     *  the asynchronous service poke.
+     *  @return true if this call synchronously transitioned pass_through to 1. */
+    private boolean applyRulesNow(String prefix) {
         Intent batt = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (batt == null) return;
+        if (batt == null) return false;
         int lvl = batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
         int scale = batt.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         int plugged = batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-        if (lvl < 0 || scale <= 0 || plugged == 0) return;
+        if (lvl < 0 || scale <= 0 || plugged == 0) {
+            Pc.updateCapLatch(this, Math.max(0, lvl), false);
+            return false;
+        }
         int level = Math.round(lvl * 100f / scale);
+        boolean capOn = Pc.updateCapLatch(this, level, true);
         int desired;
         String why;
-        if (Pc.capEnabled(this) && level >= Pc.capPct(this)) {
+        if (capOn) {
             desired = 1;
             why = "hard cap: never charge above " + Pc.capPct(this) + "%";
+        } else if (!Pc.master(this)) {
+            desired = 0;
+            why = "mode OFF";
         } else {
             Calendar cal = Calendar.getInstance();
             int nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE);
@@ -644,17 +675,18 @@ public class MainActivity extends Activity {
         }
         if (desired == 1 && level < 25) {
             Pc.log(this, "Refused ON at " + level + "% (< 25% floor)");
-            return;
+            return false;
         }
         Integer cur = Pc.read(this);
-        if (cur != null && cur == desired) return; // already there - the service poke refreshes the notification
+        if (cur != null && cur == desired) return false;
         Pc.WriteResult r = Pc.write(this, desired);
         String msg = r.verified(desired)
-                ? "Mode: Auto - bypass " + (desired == 1 ? "ON" : "OFF") + " (" + why + ", batt " + level + "%) VERIFIED readback=" + r.readback
-                : "Mode: Auto - bypass write " + desired + " WRITE FAILED readback=" + r.readback
+                ? prefix + " - bypass " + (desired == 1 ? "ON" : "OFF") + " (" + why + ", batt " + level + "%) VERIFIED readback=" + r.readback
+                : prefix + " - bypass write " + desired + " WRITE FAILED readback=" + r.readback
                         + (r.error != null ? " err=" + r.error : "");
         Pc.log(this, msg);
         setLast(msg);
+        return desired == 1 && r.verified(1);
     }
 
     private void updateWindowLabels() {
@@ -747,6 +779,14 @@ public class MainActivity extends Activity {
                 ? "✓ Background run: allowed"
                 : "! Background run: not exempt - tap 'Allow background run' in the Log card").append('\n');
         if (!bgOk) warn = true;
+        if (Build.VERSION.SDK_INT >= 31) {
+            android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(ALARM_SERVICE);
+            boolean exactOk = am != null && am.canScheduleExactAlarms();
+            sb.append(exactOk
+                    ? "✓ Exact alarms: allowed - window times fire on time"
+                    : "! Exact alarms: not granted - window ON/OFF times may drift while the phone sleeps").append('\n');
+            if (!exactOk) warn = true;
+        }
         Intent batt = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         int plugged = batt != null ? batt.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) : 0;
         sb.append(plugged == BatteryManager.BATTERY_PLUGGED_AC
@@ -792,14 +832,17 @@ public class MainActivity extends Activity {
 
     // ---------- actions ----------
 
-    private void startPassService() { startPassService(false); }
+    private void startPassService() { startPassService(false, false); }
+
+    private void startPassService(boolean fresh) { startPassService(fresh, false); }
 
     /** @param fresh true when this poke follows a CONFIG CHANGE (slider drag
-     *  end, mode switch): the service then re-evaluates strictly against the
-     *  current settings with no hold band (see PassService.EXTRA_FRESH). */
-    private void startPassService(boolean fresh) {
+     *  end, mode/cap switch): the service then re-evaluates strictly against
+     *  the current settings (see PassService.EXTRA_FRESH). */
+    private void startPassService(boolean fresh, boolean resetOn) {
         Intent svc = new Intent(this, PassService.class);
         if (fresh) svc.putExtra(PassService.EXTRA_FRESH, true);
+        if (resetOn) svc.putExtra(PassService.EXTRA_RESET_ON, true);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);
     }
 
@@ -879,12 +922,16 @@ public class MainActivity extends Activity {
         if (logText == null) return;
         String full = Pc.getLog(this);
         String[] lines = full.split("\n");
-        int from = Math.max(0, lines.length - 15);
+        int from = Math.max(0, lines.length - 20);
         StringBuilder sb = new StringBuilder();
         for (int i = from; i < lines.length; i++) {
             if (i > from) sb.append('\n');
             sb.append(lines[i]);
         }
-        logText.setText(sb.toString());
+        String shown = sb.toString();
+        if (!shown.equals(lastLogShown)) {
+            lastLogShown = shown;
+            logText.setText(shown);
+        }
     }
 }

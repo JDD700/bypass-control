@@ -68,11 +68,55 @@ public final class Pc {
      *  is allowed; charging above it never is. */
     public static int capRelease(Context c) { return capPct(c) - 2; }
 
-    /** The hard cap is a user TOGGLE (v7), default ON: James asked for the
-     *  feature, the switch exists so he can turn it off. When false there is
+    /** The hard cap is a user TOGGLE (v7), default ON. When false there is
      *  no cap at all - the phone may charge to 100% and every other rule
-     *  behaves exactly as before. */
+     *  behaves normally. */
     public static boolean capEnabled(Context c) { return cfg(c).getBoolean("capEnabled", true); }
+
+    /** Persisted hard-cap latch so PassService and MainActivity share the exact
+     *  same cap state and survive service restarts without losing the latch. */
+    public static boolean capActive(Context c) { return cfg(c).getBoolean("capActive", false); }
+    public static void setCapActive(Context c, boolean v) {
+        if (capActive(c) != v) cfg(c).edit().putBoolean("capActive", v).apply();
+    }
+
+    /** Update and return the persisted hard-cap latch for the current plug
+     *  state and battery level.
+     *  - Unplugged or cap disabled -> clears the latch and returns false.
+     *  - Plugged & cap enabled:
+     *      - level >= capPct -> latches true;
+     *      - level <= capRelease -> clears latch (logs release if it was active);
+     *      - between capRelease and capPct -> keeps the existing latch state. */
+    public static boolean updateCapLatch(Context c, int level, boolean plugged) {
+        if (!plugged || !capEnabled(c)) {
+            setCapActive(c, false);
+            return false;
+        }
+        int cap = capPct(c);
+        int rel = capRelease(c);
+        boolean was = capActive(c);
+        if (level >= cap) {
+            if (!was) setCapActive(c, true);
+            return true;
+        }
+        if (level <= rel) {
+            if (was) {
+                setCapActive(c, false);
+                log(c, "Hard cap released at " + level + "% (<= " + rel + "%) - normal rules resume");
+            }
+            return false;
+        }
+        return was;
+    }
+
+    /** Side-effect-free check: would the hard cap require bypass ON for this
+     *  plug state and battery level right now? */
+    public static boolean capWantsOn(Context c, int level, boolean plugged) {
+        if (!plugged || !capEnabled(c)) return false;
+        if (level >= capPct(c)) return true;
+        if (level <= capRelease(c)) return false;
+        return capActive(c);
+    }
 
     /** v7 single battery control: the CHARGE THRESHOLD. Below this level the
      *  phone charges; at or above it, it doesn't (bypass on). A pure function
@@ -96,8 +140,8 @@ public final class Pc {
     // ---------- write executor (v10) ----------
     // Two ways to write pass_through:
     //  - DIRECT (default): Settings.System.putInt from the app itself. Works
-    //    on devices where the legacy targetSdk-22 exemption applies (proven
-    //    on James's Fold 8). Needs no helper app and survives reboots.
+    //    on devices where the legacy targetSdk-22 exemption applies (verified
+    //    on Samsung Galaxy Z Fold 8). Needs no helper app and survives reboots.
     //  - SHIZUKU: the write is executed by the Shizuku server with shell
     //    identity (`settings put ...`), which the SettingsProvider always
     //    accepts. For devices where the direct write is rejected. Requires
@@ -176,16 +220,22 @@ public final class Pc {
         }
     }
 
+    private static final ThreadLocal<SimpleDateFormat> LOG_TS_FMT = new ThreadLocal<SimpleDateFormat>() {
+        @Override protected SimpleDateFormat initialValue() {
+            return new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US);
+        }
+    };
+
     public static void log(Context c, String msg) {
         synchronized (LOCK) {
-            String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+            String ts = LOG_TS_FMT.get().format(new Date());
             List<String> lines = new ArrayList<>();
             String old = c.getSharedPreferences(LOGP, Context.MODE_PRIVATE).getString("log", "");
             if (old != null && !old.isEmpty()) {
                 for (String s : old.split("\n")) lines.add(s);
             }
             lines.add(ts + "  " + msg);
-            while (lines.size() > 50) lines.remove(0);
+            while (lines.size() > 120) lines.remove(0);
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < lines.size(); i++) {
                 if (i > 0) sb.append('\n');
